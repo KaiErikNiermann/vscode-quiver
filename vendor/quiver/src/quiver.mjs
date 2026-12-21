@@ -677,7 +677,9 @@ QuiverImportExport.tikz_cd = new class extends QuiverImportExport {
                     }}{${
                         (100 - edge.options.shorten.target) / 100
                     }}`;
-                    add_dependency("quiver", "shortened arrows");
+                    if (!settings.package_version_is_at_least("1.6.0")) {
+                        add_dependency("quiver 1.6.0", "shortened arrows");
+                    }
                 }
 
                 // Edge styles.
@@ -701,11 +703,16 @@ QuiverImportExport.tikz_cd = new class extends QuiverImportExport {
                             } else {
                                 parameters.Rightarrow = "";
                             }
+                            if (settings.package_version_is_at_least("1.7.0")) {
+                                parameters["nfold"] = "";
+                            }
                         } else if (edge.options.level > 2) {
                             // So for n-cells for n > 2, we make use of tikz-nfold.
                             parameters.Rightarrow = "";
                             parameters["scaling nfold"] = edge.options.level;
-                            add_dependency("tikz-nfold", "triple arrows or higher");
+                            if (!settings.package_version_is_at_least("1.7.0")) {
+                                add_dependency("tikz-nfold", "triple arrows or higher");
+                            }
                         }
 
                         const midpoint = (edge.options.shorten.source
@@ -828,6 +835,20 @@ QuiverImportExport.tikz_cd = new class extends QuiverImportExport {
                                 }
                                 break;
 
+                            case "coil":
+                                parameters[`coil${
+                                    edge.options.style.tail.side === "top" ? "" : "'"
+                                }`] = "";
+                                if (edge.options.level > 1) {
+                                    tikz_incompatibilities.add(
+                                        "double arrows or higher with coil tails"
+                                    );
+                                }
+                                if (!settings.package_version_is_at_least("1.7.0")) {
+                                    add_dependency("quiver 1.7.0", "coil tails");
+                                }
+                                break;
+
                             case "none":
                                 // This is the default in tikz-cd.
                                 break;
@@ -860,6 +881,18 @@ QuiverImportExport.tikz_cd = new class extends QuiverImportExport {
                                     tikz_incompatibilities.add(
                                         "double arrows or higher with harpoon heads"
                                     );
+                                }
+                                break;
+
+                            case "multimap":
+                                parameters["multimap"] = "";
+                                if (edge.options.level > 1) {
+                                    tikz_incompatibilities.add(
+                                        "double arrows or higher with multimap heads"
+                                    );
+                                }
+                                if (!settings.package_version_is_at_least("1.7.0")) {
+                                    add_dependency("quiver 1.7.0", "multimap heads");
                                 }
                                 break;
                         }
@@ -1113,6 +1146,9 @@ QuiverExport.fletcher = new class extends QuiverExport {
                             case "arrowhead":
                                 arrow_marks += "<";
                                 break;
+                            case "coil":
+                                fletcher_incompatibilities.add("coil tails");
+                                break;
                         }
                         // Arrow body
                         switch (edge.options.style.body.name){
@@ -1169,6 +1205,9 @@ QuiverExport.fletcher = new class extends QuiverExport {
                             case "harpoon":
                                 arrow_marks += "harpoon";
                                 arrow_marks += edge.options.style.head.side === "top" ? "" : "'";
+                                break;
+                            case "multimap":
+                                arrow_marks += "O";
                                 break;
                         }
                         break;
@@ -1285,9 +1324,14 @@ QuiverImportExport.base64 = new class extends QuiverImportExport {
             };
         }
 
-        // Encode the macro URL if it's not null.
-        const macro_data = options.macro_url !== null
-            ? `&macro_url=${encodeURIComponent(options.macro_url)}` : "";
+        // Encode at most one macro source. It should not be possible for both `macro_url` and
+        // `macro_text` to be non-null: however, if for whatever reason they are both non-null, we
+        // prioritise inline definitions over URL macros.
+        const macro_data = options.macro_text !== null && options.macro_text.trim() !== ""
+            ? `&macros=${encodeURIComponent(options.macro_text)}`
+            : (options.macro_url !== null && options.macro_url.trim() !== ""
+                ? `&macro_url=${encodeURIComponent(options.macro_url)}`
+                : "");
 
         const renderer = settings.get("quiver.renderer");
         return {
@@ -1685,10 +1729,15 @@ QuiverExport.html = new class extends QuiverExport {
             options.dimensions.width + 2 * CONSTANTS.EMBED_PADDING,
             options.dimensions.height + 2 * CONSTANTS.EMBED_PADDING,
         ];
+        const theme = settings.get("export.embed.theme");
         return {
             data: `<!-- ${url} -->
 <iframe class="quiver-embed" \
-src="${url}${!quiver.is_empty() ? "&" : "#"}embed" \
+src="${url}${!quiver.is_empty() ? "&" : "#"}embed${
+    theme !== CONSTANTS.THEMES.LIGHT ? `&theme=${theme}` : ""
+}${
+    options.scale !== 0 ? `&scale=${options.scale}` : ""
+}" \
 width="${width}" \
 height="${height}" \
 style="border-radius: 8px; border: none;">\

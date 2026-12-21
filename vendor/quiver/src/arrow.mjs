@@ -27,8 +27,6 @@ export const CONSTANTS = {
     STROKE_WIDTH: 1.5,
     /// The extra padding (in pixels) of the background around an edge.
     BACKGROUND_PADDING: 16,
-    /// The opacity (0 to 1) of the background.
-    BACKGROUND_OPACITY: 0.2,
     /// How much padding (in pixels) to give to masks to ensure they crop sufficiently.
     MASK_PADDING: 4,
     /// How much spacing (in pixels) to leave between arrowheads of the same type.
@@ -108,10 +106,16 @@ export const CONSTANTS = {
         HARPOON_TOP: ["harpoon-top"],
         /// A harpoon: just the lower part of the arrow head (⇁).
         HARPOON_BOTTOM: ["harpoon-bottom"],
+        /// A multimap (⊸).
+        MULTIMAP: ["multimap"],
         /// A hook (↪).
         HOOK_TOP: ["hook-top"],
-        /// A hook (↩).
+        /// A hook.
         HOOK_BOTTOM: ["hook-bottom"],
+        /// A coil.
+        COIL_TOP: ["coil-top"],
+        /// A coil (↬).
+        COIL_BOTTOM: ["coil-bottom"],
         /// The corner of a square, used for pullbacks and pushouts.
         CORNER: ["corner"],
         /// The corner of a square, used for an alternate style for pullbacks and pushouts.
@@ -154,7 +158,8 @@ export class ArrowStyle {
         this.heads = CONSTANTS.ARROW_HEAD_STYLE.NORMAL;
         this.tails = CONSTANTS.ARROW_HEAD_STYLE.NONE;
         // The colour of the arrow.
-        this.colour = "black";
+        // `null` denotes the default colour, i.e. a colour that has not been explicitly assigned.
+        this.colour = null;
     }
 }
 
@@ -202,7 +207,8 @@ export class Arrow {
         this.id = Arrow.NEXT_ID++;
         this.element = new DOM.Div({ class: "arrow" });
         // The background to the edge, with which the user may interact.
-        this.background = new DOM.SVGElement("svg").add_to(this.element);
+        this.background = new DOM.SVGElement("svg", { class: "arrow-background" })
+            .add_to(this.element);
         // The SVG containing the edge itself, including the arrow head and tail.
         this.svg = new DOM.SVGElement("svg").add_to(this.element);
         // The mask to be used for any edges having this edge as a source or target.
@@ -415,7 +421,7 @@ export class Arrow {
         // the curve is very high, the tangent near the source/target can become essentially
         // vertical. We always pad enough for the arrowhead (plus its stroke width).
         const padding = CONSTANTS.BACKGROUND_PADDING +
-            + Math.max(head_height, CONSTANTS.STROKE_WIDTH) / 2;
+            + Math.max(head_height * 2, CONSTANTS.STROKE_WIDTH) / 2;
 
         // The distance from the source to the target.
         const length = this.length();
@@ -482,10 +488,6 @@ export class Arrow {
         }
 
         // Redraw the background.
-        // First, set the opacity.
-        this.background.set_style({
-            opacity: CONSTANTS.BACKGROUND_OPACITY,
-        });
 
         // Draw the actual background. We only want to draw the background from endpoint to
         // endpoint, so we use `stroke-dasharray` to control where the background starts and ends.
@@ -493,10 +495,10 @@ export class Arrow {
         const arclen_to_end = curve.arc_length(end.t);
         const arclen = curve.arc_length(1);
         const bg_path = new Path().move_to(offset);
-        this.requisition_element(this.background, "path.arrow-background", {
+        this.requisition_element(this.background, "path", {
             d: `${ curve.render(bg_path) }`,
             fill: "none",
-            stroke: "black",
+            stroke: "currentColor",
             "stroke-width": edge_width + CONSTANTS.BACKGROUND_PADDING * 2,
             "stroke-dasharray": `0 ${arclen_to_start} ${
                 arclen_to_end - arclen_to_start} ${Math.ceil(arclen - arclen_to_end)}`,
@@ -512,11 +514,11 @@ export class Arrow {
                 const point = offset.add(endpoint);
                 const name = is_start ? "source" : "target";
                 // Draw the semicircle (actually a circle, but half of it is idempotent).
-                this.requisition_element(this.background, `circle.${name}.arrow-background`, {
+                this.requisition_element(this.background, `circle.${name}`, {
                     cx: point.x,
                     cy: point.y,
                     r: edge_width / 2 + CONSTANTS.BACKGROUND_PADDING,
-                    fill: "black",
+                    fill: "currentColor",
                 });
                 // Add a handle to the endpoint.
                 const origin = Point.diag(CONSTANTS.HANDLE_RADIUS).sub(endpoint);
@@ -542,14 +544,18 @@ export class Arrow {
 
         // Redraw the arrow itself.
 
+        this.svg.set_style({ color: this.style.colour });
+
         // Hooks are drawn at the end of the line, so we must adjust the length of the line
         // to account for them. All other arrowhead styles are drawn within the bounds of the
         // edge.
         const shorten = {
-            start: this.style.tails.length > 0 && this.style.tails[0].startsWith("hook")
-                ? head_width : 0,
-            end: this.style.heads.length > 0 && this.style.heads[0].startsWith("hook")
-                ? head_width : 0,
+            start: this.style.tails.length > 0 && (
+                this.style.tails[0].startsWith("hook") || this.style.tails[0].startsWith("coil")
+            ) ? head_width : 0,
+            end: this.style.heads.length > 0 && (
+                this.style.heads[0].startsWith("hook") || this.style.heads[0].startsWith("coil")
+            ) ? head_width : 0,
         };
 
         // Create a clipping mask for the edge. We use this to cut out the gaps in an n-cell,
@@ -587,7 +593,7 @@ export class Arrow {
         const edge = this.requisition_element(this.svg, "path.arrow-edge", {
             mask: `url(#arrow${this.id}-clipping-mask)`,
             fill: "none",
-            stroke: this.style.colour,
+            stroke: "currentColor",
             "stroke-width": stroke_width,
             // We use the default `stroke-linecap` option of `butt`. We'd prefer to use `round`,
             // especially for dashed and dotted lines, but unfortunately this doesn't work well with
@@ -599,12 +605,12 @@ export class Arrow {
         // When we draw squiggly arrows, we have straight line padding near the tail and head, which
         // we need to account for when drawing dashed lines.
         const adjust_dash_padding = (heads, endpoint, is_start) => {
-            if (heads.length > 0 && heads[0] === "mono") {
-                // The "mono" style is special in that its angle is not based on an endpoint, but is
-                // offset from an endpoint. When we draw n-cells, if we simply the dashes to the
-                // endpoint offset, these will be too short when the rotation of the head is
-                // different to the rotation of the endpoint. We therefore have to add some padding
-                // at the endpoint to make sure we always draw enough line.
+            if (heads.length > 0 && (heads[0] === "mono" || heads[0] === "multimap")) {
+                // The "mono"/"multimap" styles is special in that its angle is not based on an
+                // endpoint, but is offset from an endpoint. When we draw n-cells, if we simply the
+                // dashes to the endpoint offset, these will be too short when the rotation of the
+                // head is different to the rotation of the endpoint. We therefore have to add some
+                // padding at the endpoint to make sure we always draw enough line.
                 const head_angle = curve.tangent(t_after_length(
                     curve.arc_length(endpoint.t) + head_width * (is_start ? 1 : -1)
                 ));
@@ -674,7 +680,7 @@ export class Arrow {
                     d: `${path}`,
                     mask: `url(#arrow${this.id}-label-clipping-mask)`,
                     fill: "none",
-                    stroke: this.style.colour,
+                    stroke: "currentColor",
                     "stroke-width": CONSTANTS.STROKE_WIDTH,
                     "stroke-linecap": "round",
                 });
@@ -690,7 +696,7 @@ export class Arrow {
                     cy: centre.y,
                     r: head_height / 2,
                     mask: `url(#arrow${this.id}-label-clipping-mask)`,
-                    fill: this.style.colour,
+                    fill: "currentColor",
                     stroke: "none",
                 });
                 }
@@ -707,7 +713,7 @@ export class Arrow {
                     r: head_height / 2,
                     mask: `url(#arrow${this.id}-label-clipping-mask)`,
                     fill: "none",
-                    stroke: this.style.colour,
+                    stroke: "currentColor",
                     "stroke-width": CONSTANTS.STROKE_WIDTH,
                 });
                 // Crop the inside out of the bullet.
@@ -1126,13 +1132,12 @@ export class Arrow {
         return new Arc(origin, chord, chord <= inner_dis, r, angle);
     }
 
-    /// Redraw the heads or tails attached to an end of the edge.
-    /// In general, we can draw arbitrary sequences of different arrowheads and they will compose
-    /// nicely. However, we don't account for harpoons or hooks in combination with other arrowheads
-    /// (even with others of the same kind), as I cannot see how to make these look good in
-    /// combination. Thus, passing a non-singleton array containing "harpoon" or "hook" will likely
-    /// have unexpected effects, as it has not been tested (likely defaulting to just drawing a
-    /// harpoon or hook).
+    /// Redraw the heads or tails attached to an end of the edge. In general, we can draw arbitrary
+    /// sequences of different arrowheads and they will compose nicely. However, we don't account
+    /// for harpoons/hooks/coils in combination with other arrowheads (even with others of the same
+    /// kind), as I cannot see how to make these look good in combination. Thus, passing a
+    /// non-singleton array containing "harpoon"/"hook"/"coil" will likely have unexpected effects,
+    /// as it has not been tested (likely defaulting to just drawing a harpoon/hook/coil).
     /// Returns `{ path, total_width }`.
     redraw_heads(constants, heads, endpoint, is_start, is_mask) {
         // Note that, throughout, we use `head` as a contraction of `arrowhead`, which can be drawn
@@ -1228,7 +1233,7 @@ export class Arrow {
                 path.move_to(point);
                 path.arc_by(
                     new Point(start_sign * head_width, head_width),
-                    // We're drawing a semicircle, so the angle is *actually* unimportant.
+                    // We're drawing a semicircle, so the angle is actually unimportant.
                     angle,
                     // This argument appears to be unimportant.
                     false,
@@ -1238,6 +1243,57 @@ export class Arrow {
             }
 
             // Hooks are drawn at the end of edges and therefore aren't considered to take up any
+            // space on the edge itself.
+            total_width = 0;
+        } else if (includes_any(heads, "coil-top", "coil-bottom")) {
+            // The following is very similar to the case of hooks.
+            if (is_mask) {
+                // We don't need masks for coils, because they're simply drawn perfectly at the
+                // ends.
+                return { path: null, total_width: 0 };
+            }
+
+            const t = t_after_length(arclen_to_endpoint);
+            const base_point = curve.point(t);
+            const angle = curve.tangent(t);
+            const side_sign
+                = heads.find((head) => head.startsWith("coil")).endsWith("top") ? 1 : -1;
+            // To avoid artefacts elsewhere, we mask a little overenthusiastically (see
+            // `ENDPOINT_PADDING`). To avoid a line of transparent pixels, we adjust the tail here.
+            const MASK_ADJUSTMENT = 0.5;
+            // We draw a coil connecting to the ends of each of the n lines forming the n-cell.
+            for (let i = 0; i < this.style.level; ++i) {
+                const point = base_point
+                    .add(offset)
+                    .add(new Point(
+                        MASK_ADJUSTMENT,
+                        side_sign * stroke_width / 2
+                            - side_sign * CONSTANTS.STROKE_WIDTH / 2
+                            - side_sign * (CONSTANTS.LINE_SPACING + CONSTANTS.STROKE_WIDTH) * i,
+                    ).rotate(angle));
+                path.move_to(point);
+                path.arc_by(
+                    new Point(start_sign * head_width, head_width),
+                    // We're drawing a semicircle, so the angle is actually unimportant.
+                    angle,
+                    // This argument appears to be unimportant.
+                    false,
+                    side_sign === 1 ? end_ind : 1 - end_ind,
+                    new Point(0, side_sign * head_width * 2).rotate(angle),
+                );
+                // Draw another semicircle.
+                path.arc_by(
+                    new Point(start_sign * head_width, head_width),
+                    angle,
+                    false,
+                    side_sign === 1 ? end_ind : 1 - end_ind,
+                    new Point(head_width, -head_width * side_sign).rotate(angle),
+                );
+                path.line_by(new Point(0, -(head_width + CONSTANTS.LINE_SPACING * 2) * side_sign)
+                    .rotate(angle));
+            }
+
+            // Coils are drawn at the end of edges and therefore aren't considered to take up any
             // space on the edge itself.
             total_width = 0;
         } else {
@@ -1257,11 +1313,13 @@ export class Arrow {
                 let margin_left, margin_right, margin_begin;
                 switch (heads[i]) {
                     case "epi":
+                    case "multimap":
                     case "corner":
                     case "corner-inverse":
                         [margin_left, margin_right, margin_begin] = [0, head_width, 0];
                         break;
                     case "mono":
+                    case "multimap":
                         [margin_left, margin_right, margin_begin] = [0, head_width, head_width];
                         break;
                     case "maps to":
@@ -1323,11 +1381,11 @@ export class Arrow {
                                             = -start_sign * (head_width + CONSTANTS.MASK_PADDING);
                                         break;
                                     case "mono":
-                                        // We have to pad the mask for "mono" for the same reason we
-                                        // add `dash_padding`. In this case, we have to add twice as
-                                        // much, because the padding is added everywhere, even where
-                                        // it is not needed, so we need to make sure we cover it
-                                        // with the mask.
+                                        // We have to pad the mask for "mono" for the
+                                        // same reason we add `dash_padding`. In this case, we have
+                                        // to add twice as much, because the padding is added
+                                        // everywhere, even where it is not needed, so we need to
+                                        // make sure we cover it with the mask.
                                         const padding
                                             = (is_start ? dash_padding.start : dash_padding.end)
                                                 * 2;
@@ -1340,6 +1398,12 @@ export class Arrow {
                                 );
                             }
                         }
+                        break;
+                    case "multimap":
+                        const r = head_height / 2;
+                        path.move_to(point.sub(new Point(r, 0)));
+                        path.arc_by(new Point(r, r), 0, true, false, new Point(r * 2, 0));
+                        path.arc_by(new Point(r, r), 0, true, false, new Point(-r * 2, 0));
                         break;
 
                     // The corner symbol used for pullbacks and pushouts.
@@ -1386,7 +1450,7 @@ export class Arrow {
                 d: `${path}`,
                 mask: !is_mask ? `url(#arrow${this.id}-label-clipping-mask)` : null,
                 fill: is_mask ? "black" : "none",
-                stroke: !is_mask ? this.style.colour : "none",
+                stroke: !is_mask ? "currentColor" : "none",
                 "stroke-width": CONSTANTS.STROKE_WIDTH,
                 "stroke-linecap": "round",
             }),
