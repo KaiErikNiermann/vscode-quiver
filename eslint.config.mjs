@@ -65,6 +65,7 @@ export default tseslint.config(
       "node_modules/**",
       "eslint.config.mjs",
       "vendor/**",
+      ".remember/**",
       "vitest.config.ts",
       "e2e/**/*.cjs",
     ]
