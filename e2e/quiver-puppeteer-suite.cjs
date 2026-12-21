@@ -1,4 +1,6 @@
 const assert = require("node:assert/strict");
+const fs = require("node:fs");
+const path = require("node:path");
 const puppeteer = require("puppeteer-core");
 const vscode = require("vscode");
 
@@ -106,10 +108,16 @@ async function run() {
       `Expected ready status in webview, got: ${statusText}`,
     );
   } finally {
-    await browser.close();
+    // Not close(): that quits VS Code itself before the result gets back.
+    await browser.disconnect();
   }
 }
 
+// VS Code forwards only an exit code for a failed suite, so leave the reason for the runner.
 module.exports = {
-  run,
+  run: () =>
+    run().catch((error) => {
+      fs.writeFileSync(path.join(path.dirname(FIXTURE_PATH), "failure.txt"), String(error?.stack ?? error));
+      throw error;
+    }),
 };
