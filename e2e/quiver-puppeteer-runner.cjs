@@ -3,7 +3,6 @@
 const fs = require("node:fs/promises");
 const os = require("node:os");
 const path = require("node:path");
-const { spawnSync } = require("node:child_process");
 const { runTests } = require("@vscode/test-electron");
 
 const DEFAULT_DEBUG_PORT = "9333";
@@ -15,27 +14,14 @@ async function makeWorkspace() {
   return { fixturePath, workspaceDir };
 }
 
-function resolveLocalCodeExecutable() {
-  const fromEnvironment = process.env.VSCODE_QUIVER_VSCODE_EXECUTABLE;
-  if (typeof fromEnvironment === "string" && fromEnvironment.trim().length > 0) {
-    return fromEnvironment.trim();
-  }
-  const resolved = spawnSync("sh", ["-lc", "command -v code"], {
-    encoding: "utf8",
-  });
-  if (resolved.status !== 0) {
-    return undefined;
-  }
-  const candidate = resolved.stdout.trim();
-  return candidate.length === 0 ? undefined : candidate;
-}
-
 async function main() {
   const extensionRoot = path.resolve(__dirname, "..");
   const debugPort = process.env.VSCODE_QUIVER_E2E_DEBUG_PORT ?? DEFAULT_DEBUG_PORT;
   const { fixturePath, workspaceDir } = await makeWorkspace();
   const extensionTestsPath = path.join(__dirname, "quiver-puppeteer-suite.cjs");
-  const localCodeExecutable = resolveLocalCodeExecutable();
+  // Only an explicit Electron binary replaces the downloaded VS Code. The `code` on PATH is the
+  // command-line launcher, which exits 0 at once without running the suite.
+  const codeExecutable = process.env.VSCODE_QUIVER_VSCODE_EXECUTABLE?.trim();
 
   try {
     await runTests({
@@ -55,10 +41,12 @@ async function main() {
         "--disable-workspace-trust",
       ],
       reuseMachineInstall: false,
-      ...(localCodeExecutable === undefined
-        ? {}
-        : { vscodeExecutablePath: localCodeExecutable }),
+      ...(codeExecutable ? { vscodeExecutablePath: codeExecutable } : {}),
     });
+  } catch (error) {
+    const reason = await fs.readFile(path.join(workspaceDir, "failure.txt"), "utf8").catch(() => "");
+    console.error(reason);
+    throw error;
   } finally {
     if (process.env.VSCODE_QUIVER_E2E_KEEP_WORKSPACE !== "1") {
       await fs.rm(workspaceDir, {
