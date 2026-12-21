@@ -43,6 +43,9 @@ async function main() {
       reuseMachineInstall: false,
       ...(codeExecutable ? { vscodeExecutablePath: codeExecutable } : {}),
     });
+    // Rejects when the suite never ran, whatever the exit code said.
+    const passed = await fs.readFile(path.join(workspaceDir, "passed.txt"), "utf8");
+    console.log(`vscode-quiver E2E passed: ${passed}`);
   } catch (error) {
     const reason = await fs.readFile(path.join(workspaceDir, "failure.txt"), "utf8").catch(() => "");
     console.error(reason);
