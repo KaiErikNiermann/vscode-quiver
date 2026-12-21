@@ -42,6 +42,13 @@ pnpm lint
 Press **F5** in VS Code to launch an Extension Development Host with the
 extension loaded.
 
+The webview test runs the extension in a real VS Code, which it downloads on the first run. It
+needs `xvfb-run` and runs on a virtual display:
+
+```sh
+just e2e
+```
+
 ## Vendor workflow
 
 Upstream q.uiver sources live in `vendor/quiver/` and are not edited directly.
