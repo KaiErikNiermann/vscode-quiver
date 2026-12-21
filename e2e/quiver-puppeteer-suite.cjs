@@ -160,11 +160,19 @@ async function run() {
   }
 }
 
-// VS Code forwards only an exit code for a failed suite, so leave the reason for the runner.
+function report(name, text) {
+  fs.writeFileSync(path.join(path.dirname(FIXTURE_PATH), name), text);
+}
+
+// VS Code forwards only an exit code, so leave the outcome for the runner: the reason for a
+// failure, and proof that a pass really ran the checks.
 module.exports = {
   run: () =>
-    run().catch((error) => {
-      fs.writeFileSync(path.join(path.dirname(FIXTURE_PATH), "failure.txt"), String(error?.stack ?? error));
-      throw error;
-    }),
+    run().then(
+      () => report("passed.txt", "webview ready, dark theme and save checked"),
+      (error) => {
+        report("failure.txt", String(error?.stack ?? error));
+        throw error;
+      },
+    ),
 };
