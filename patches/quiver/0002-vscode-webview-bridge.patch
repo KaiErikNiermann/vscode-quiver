@@ -1,7 +1,7 @@
 --- a/vendor/quiver/src/ui.mjs
 +++ b/vendor/quiver/src/ui.mjs
-@@ -57,6 +57,40 @@
-     FLETCHER_VERSION: "0.5.8",
+@@ -62,6 +62,40 @@ Object.assign(CONSTANTS, {
+     },
  });
  
 +const safe_storage_get = (key) => {
@@ -41,7 +41,7 @@
  /// Various states for the UI (e.g. whether cells are being rearranged, or connected, etc.).
  class UIMode {
      constructor() {
-@@ -1096,13 +1130,13 @@
+@@ -1147,13 +1181,13 @@ class UI {
          // will be `null`. If it's `null`, we display the welcome pane. If it's non-null, but
          // doesn't match the current version of quiver, we may display the new features of the
          // current version of quiver. Otherwise, we do nothing.
@@ -57,7 +57,7 @@
          }
  
          // Set up the welcome pane.
-@@ -1148,7 +1182,7 @@
+@@ -1266,7 +1300,7 @@ class UI {
              // `version-previous-use` variable in these edge cases: the user may have dismissed the
              // welcome pane accidentally, in which case refreshing the page will be enough to get
              // the pane back.
@@ -66,7 +66,7 @@
              welcome_pane.class_list.add("hidden");
          }).add_to(welcome_pane);
  
-@@ -3920,7 +3954,7 @@
+@@ -4176,7 +4210,7 @@ class Settings {
              // Try to update the default values with the saved settings.
              this.data = Object.assign(
                  this.data,
@@ -75,16 +75,16 @@
              );
          } catch (_) {
              // The JSON stored in `settings` was malformed.
-@@ -3935,7 +3969,7 @@
+@@ -4191,7 +4225,7 @@ class Settings {
      /// Saves a user setting.
      set(setting, value) {
          this.data[setting] = value;
 -        window.localStorage.setItem("settings", JSON.stringify(this.data));
 +        safe_storage_set("settings", JSON.stringify(this.data));
      }
- }
  
-@@ -8217,6 +8251,240 @@
+     /// Returns whether `quiver.package_version` is at least the specified version string.
+@@ -8596,6 +8630,240 @@ document.addEventListener("DOMContentLoaded", () => {
      const ui = new UI(body);
      ui.initialise();
  
@@ -325,7 +325,7 @@
      const load_quiver_from_query_string = () => {
          const query_data = url_parameters();
  
-@@ -8318,11 +8586,12 @@
+@@ -8720,11 +8988,12 @@ document.addEventListener("DOMContentLoaded", () => {
      };
  
      // Immediately load the KaTeX library as an ES6 module (regardless of the current renderer).
@@ -339,7 +339,7 @@
          return module.default;
      }).catch(() => {
          // Handle KaTeX not loading (somewhat) gracefully.
-@@ -8331,6 +8600,7 @@
+@@ -8733,6 +9002,7 @@ document.addEventListener("DOMContentLoaded", () => {
          if (ui.settings.get("quiver.renderer") === "katex") {
              ui.element.query_selector(".loading-screen").class_list.add("hidden");
          }
@@ -347,7 +347,7 @@
      });
  
      // Load the style sheet needed for KaTeX.
-@@ -8348,5 +8618,6 @@
+@@ -8750,5 +9020,6 @@ document.addEventListener("DOMContentLoaded", () => {
      window.addEventListener("popstate", () => {
          ui.reset();
          load_quiver_from_query_string();

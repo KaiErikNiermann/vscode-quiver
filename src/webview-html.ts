@@ -50,7 +50,6 @@ export function createQuiverWebviewHtml(
   <style>
     :root {
       --vscode-quiver-toolbar-clearance: 40px;
-      --vscode-quiver-node-foreground: #000000;
     }
     body {
       padding: 0 !important;
@@ -73,8 +72,8 @@ export function createQuiverWebviewHtml(
     .arrow foreignObject.arrow-label > .label,
     .vertex .label .katex,
     .arrow .label .katex {
-      color: var(--vscode-quiver-node-foreground);
-      fill: var(--vscode-quiver-node-foreground);
+      color: var(--cell-colour);
+      fill: var(--cell-colour);
     }
     .vertex .label .katex *,
     .arrow .label .katex * {
@@ -82,8 +81,12 @@ export function createQuiverWebviewHtml(
     }
     .vertex .label svg text,
     .arrow .label svg text {
-      fill: var(--vscode-quiver-node-foreground);
+      fill: var(--cell-colour);
       stroke: none;
+    }
+    /* A webview has no address bar or persistent URL for autosave to write to. */
+    .action[data-name="autosave-on"] {
+      display: none;
     }
     .vscode-quiver-topbar {
       position: fixed;

@@ -8,9 +8,9 @@ import { Quiver, QuiverImportExport } from "./quiver.mjs";
 /// Various parameters.
 Object.assign(CONSTANTS, {
     /// The current quiver version.
-    VERSION: "1.6.0",
-    /// When the `quiver.sty` package was last modified.
-    PACKAGE_VERSION: "2025/09/20",
+    VERSION: "1.7.0",
+    /// For which quiver version the `quiver.sty` package was last modified.
+    PACKAGE_VERSION: "1.7.0",
     /// We currently only support n-cells for (n ≤ 4). This restriction is not technical: it can be
     /// lifted in the editor without issue. Rather, this is for usability: a user is unlikely to
     /// want to draw a higher cell. For n-cells for n ≥ 3, we make use of tikz-nfold in exported
@@ -55,6 +55,11 @@ Object.assign(CONSTANTS, {
     TYPST_PREAMBLE: "#set page(width: auto, height: auto, margin: 0em)\n#set text(font: \"New Computer Modern\", 32pt)\n",
     // Fletcher version.
     FLETCHER_VERSION: "0.5.8",
+    // Themes.
+    THEMES: {
+        LIGHT: "light",
+        DARK: "dark",
+    },
 });
 
 const safe_storage_get = (key) => {
@@ -70,6 +75,18 @@ const safe_storage_set = (key, value) => {
         window.localStorage.setItem(key, value);
     } catch (_) {
         // Ignore localStorage failures in restricted embed/webview contexts.
+    }
+};
+
+// quiver saves a diagram by putting its URL in the history. A VS Code webview refuses that, since
+// the URL belongs to another origin, so there is nothing to save into.
+const safe_history = (method, url) => {
+    try {
+        history[method]({}, "", url);
+    } catch (error) {
+        if (error.name !== "SecurityError") {
+            throw error;
+        }
     }
 };
 
@@ -766,8 +783,25 @@ class UI {
         // The URL from which the macros have been fetched (if at all).
         this.macro_url = null;
 
+        // The macro definitions inserted by the user.
+        this.macro_text = null;
+
+        // The macro definitions most recently loaded from `macro_url`.
+        this.macro_url_text = null;
+
+        // A monotonically increasing ID used to ignore stale macro URL fetch results.
+        this.macro_update_number = 0;
+
         // The user settings, which are stored persistently across sessions in `localStorage`.
         this.settings = new Settings();
+
+        // The theme (e.g. light or dark).
+        this.theme = this.settings.get("quiver.theme");
+
+        // If autosave is enabled when we load the page, then the first time the user takes an
+        // action, we will push a new history state rather than replacing, so that the initial
+        // diagram is kept in the history.
+        this.start_new_history = this.settings.get("quiver.autosave");
     }
 
     /// Clear the current diagram. This also clears the history.
@@ -827,11 +861,17 @@ class UI {
     /// Returns options that are not saved persistently in `settings`, but are used to modify
     /// export output.
     options() {
-        const { macro_url } = this;
+        let scale = 0;
+        const port = this.panel.port;
+        if (port !== null && port.kind === "export" && port.format === "html") {
+            scale = this.panel.sliders.get("scale").thumbs[0].value;
+        }
         return {
-            macro_url,
+            macro_url: this.macro_url,
+            macro_text: this.macro_text,
             dimensions: this.diagram_size(),
             sep: this.panel.sep,
+            scale
         };
     }
 
@@ -1115,9 +1155,32 @@ class UI {
                     new DOM.Link("https://github.com/davidson16807", "Carl Davidson", true)
                 ).add(", for discussing and prototyping loop rendering."),
                 new DOM.Element("li").add(
+                    new DOM.Link("https://github.com/HuangxinDong", "Huangxin Dong", true)
+                ).add(", for improving the interface for custom macros."),
+                new DOM.Element("li").add(
+                    new DOM.Link("https://github.com/plp13", "Pantelis Panayiotou", true)
+                ).add(" and ").add(
+                    new DOM.Link("https://github.com/BinaryQuantumSoul", "QuantumSoul", true)
+                ).add(", for prototyping dark themes."),
+                new DOM.Element("li").add(
                     "Everyone who has improved "
                 ).add(new DOM.Element("b").add("quiver"))
                 .add(" by submitting pull requests, reporting issues or suggesting improvements.")
+            ]))
+            .add(new DOM.Element("h2").add("Dependencies"))
+            .add(new DOM.List(false, [
+                new DOM.Element("li").add(
+                    new DOM.Link("https://katex.org/", "KaTeX", true)
+                ).add(", for rendering the LaTeX labels."),
+                new DOM.Element("li").add(
+                    new DOM.Link("https://github.com/Myriad-Dreamin/typst.ts/", "typst.ts", true)
+                ).add(", for rendering the Typst labels."),
+                new DOM.Element("li").add(
+                    new DOM.Link("https://developer.chrome.com/docs/workbox", "Workbox", true)
+                ).add(", for facilitating offline support."),
+                new DOM.Element("li").add(
+                    new DOM.Link("https://proxy.cors.sh", "proxy.cors.sh", true)
+                ).add(", for the CORS proxy used for loading macros from URLs.")
             ]))
             .add(new DOM.Element("footer")
                 .add("Created by ")
@@ -1176,6 +1239,73 @@ class UI {
                 .add(".")
             );
         panes.push(welcome_pane);
+
+        // Set up the macros pane.
+        const macro_url_input = new DOM.Element("input", {
+            type: "text",
+            placeholder: "Paste URL here",
+        });
+        const macros_input = new DOM.Element("textarea", { spellcheck: "false" });
+
+        macro_url_input.listen("wheel", (event) => {
+            event.stopImmediatePropagation();
+        }, { passive: true }).listen("keydown", (event, input) => {
+            if (event.key === "Enter") {
+                event.stopPropagation();
+                this.load_macros_from_url(input.value);
+                input.blur();
+            }
+            if (event.key === "Tab") {
+                macros_input.element.focus();
+            }
+        }).listen("paste", (_, input) => {
+            delay(() => this.load_macros_from_url(input.value));
+        });
+
+        macros_input.listen("wheel", (event) => {
+            event.stopImmediatePropagation();
+        }, { passive: true }).listen("keydown", (event) => {
+            if (event.key === "Enter") {
+                event.stopPropagation();
+            }
+            if (event.key === "Tab") {
+                macro_url_input.element.focus();
+            }
+        }).listen("input", (event) => {
+            const macro_text = macros_input.element.value.trim();
+            if (macro_text !== this.macro_url_text) {
+                // Inline edits take precedence and invalidate URL fetches in flight.
+                ++this.macro_update_number;
+                this.macro_text = macro_text;
+                // We deliberately do not reset `this.macro_url` and `this.macro_url_text`, so that
+                // if the user edits the macros manually, but then reverts the changes, we can
+                // simply export the macro URL instead of all the text.
+                this.load_macros(macro_text);
+            } else {
+                this.macro_text = null;
+            }
+        });
+
+        this.macros_pane = new DOM.Div({ class: "pane hidden" })
+            .add(new DOM.Element("h1").add("Custom macros"))
+            .add(new DOM.Element("p")
+                .add("Paste a URL below to load custom macros and colours:")
+            )
+            .add(macro_url_input)
+            .add(new DOM.Element("p").add("Or input them below (one definition per line):"))
+            .add(macros_input)
+            .add(
+                new DOM.Element("p")
+                    .add("See the ")
+                    .add(new DOM.Link(
+                        "https://github.com/varkor/quiver/blob/master/tutorial.md#importing-macros-and-colours",
+                        "documentation",
+                        true,
+                    ))
+                    .add(" for more information.")
+            );
+        panes.push(this.macros_pane);
+
         new DOM.Element("button").add("Get started").listen("click", () => {
             // There are technically other ways to dismiss the welcome pane (e.g. opening the
             // keyboard shortcuts pane without clicking this button). We choose not to set the
@@ -2306,21 +2436,23 @@ class UI {
                     document.body.offsetWidth / 2 ** this.scale,
                     document.body.offsetHeight / 2 ** this.scale,
                 ).sub(Dimensions.diag(CONSTANTS.VIEW_PADDING * 2));
+
                 const pan = Offset.zero();
-                // We only adjust in the direction of movement, to avoid issues with edge cases,
-                // e.g. where the height of the screen is too small, which can cause panning
-                // vertically back and forth with each key press.
-                if (position_delta.x !== 0) {
-                    // Left.
-                    pan.x += Math.min(offset.x - (this.view.x - view.width / 2), 0);
-                    // Right.
-                    pan.x += Math.max(offset.x + width - (this.view.x + view.width / 2), 0);
+                // Left.
+                pan.x += Math.min(offset.x - (this.view.x - view.width / 2), 0);
+                // Right.
+                pan.x += Math.max(offset.x + width - (this.view.x + view.width / 2), 0);
+                // Top.
+                pan.y += Math.min(offset.y - (this.view.y - view.height / 2), 0);
+                // Bottom.
+                pan.y += Math.max(offset.y + height - (this.view.y + view.height / 2), 0);
+                // Special behaviour for extremely small views: in this case, simply centre the
+                // focus point.
+                if (view.width <= CONSTANTS.VIEW_PADDING) {
+                    pan.x = offset.x - this.view.x + width / 2;
                 }
-                if (position_delta.y !== 0) {
-                    // Top.
-                    pan.y += Math.min(offset.y - (this.view.y - view.height / 2), 0);
-                    // Bottom.
-                    pan.y += Math.max(offset.y + height - (this.view.y + view.height / 2), 0);
+                if (view.height <= CONSTANTS.VIEW_PADDING) {
+                    pan.y = offset.y - this.view.y + height / 2;
                 }
 
                 const start = performance.now();
@@ -3044,7 +3176,7 @@ class UI {
     /// actions (primarily keyboard shortcuts) will be disabled.)
     input_is_active() {
         // This may not be the label input, e.g. it may be the macros input.
-        return document.activeElement.matches('input[type="text"], div[contenteditable]')
+        return document.activeElement.matches('input[type="text"], div[contenteditable], textarea')
             && document.activeElement;
     }
 
@@ -3097,9 +3229,7 @@ class UI {
             label.style.fontSize = "";
             // Ensure that the label fits within the cell by dynamically resizing it.
             while (label.offsetWidth > max_width) {
-                const new_size = parseFloat(
-                    window.getComputedStyle(label).fontSize,
-                ) * LABEL_SCALE_STEP;
+                const new_size = parseFloat(getComputedStyle(label).fontSize) * LABEL_SCALE_STEP;
                 label.style.fontSize = `${new_size}px`;
             }
         }
@@ -3180,8 +3310,6 @@ class UI {
         // Constants for parameters of the grid pattern.
         // The (average) length of the dashes making up the cell border lines.
         const DASH_LENGTH = this.default_cell_size / 16;
-        // The border colour.
-        const BORDER_COLOUR = "lightgrey";
 
         const [width, height] = [document.body.offsetWidth, document.body.offsetHeight];
         const canvas = this.grid;
@@ -3190,7 +3318,8 @@ class UI {
         const scale = 2 ** this.scale;
 
         const context = canvas.context;
-        context.strokeStyle = BORDER_COLOUR;
+        // We should be able to simply use "currentColor" here, but Safari is buggy.
+        context.strokeStyle = getComputedStyle(canvas.element).getPropertyValue("color");
         context.lineWidth = Math.max(1, CONSTANTS.GRID_BORDER_WIDTH * scale);
         context.setLineDash([DASH_LENGTH * scale]);
 
@@ -3231,6 +3360,21 @@ class UI {
         context.stroke();
     }
 
+    /// Switch the theme of the interface.
+    switch_theme(theme) {
+        this.theme = theme;
+        this.element.class_list.toggle("dark-theme", this.theme === CONSTANTS.THEMES.DARK);
+        this.update_grid();
+        // Safari is buggy and does not update the body background colour without, for instance, the
+        // user resizing the page. This was one method that seemed to address the issue.
+        if (/^((?!chrome|android).)*safari/i.test(navigator.userAgent)) {
+            document.body.style.visibility = "hidden";
+            delay(() => document.body.style.visibility = "visible");
+        }
+        this.toolbar.element.query_selector('.action[data-name="dark-theme"] .name')
+            .replace((this.theme === CONSTANTS.THEMES.DARK ? "Light" : "Dark") + " theme");
+    }
+
     /// Get an `ArrowStyle` from the `options` associated to an edge.
     /// `ArrowStyle` is used simply for styling: we don't use it as an internal data representation
     /// for quivers. This helps keep a separation between structure and drawing, which makes it
@@ -3242,7 +3386,15 @@ class UI {
         // All arrow styles support labels, shifting, and colour.
         style.label_position = options.label_position / 100;
         style.shift = options.offset * CONSTANTS.EDGE_OFFSET_DISTANCE;
-        style.colour = options.colour.css();
+        // We only manually set the arrow colour if it's not the default colour, because in dark
+        // themes we wish to have a lighter appearance, even though the colour that will be exported
+        // is black.
+        if (options.colour.is_not_black()) {
+            style.colour = options.colour.css();
+        } else {
+            style.colour = null;
+        }
+
 
         switch (options.style.name) {
             case "arrow":
@@ -3321,6 +3473,12 @@ class UI {
                     case "arrowhead":
                         style.tails = CONSTANTS.ARROW_HEAD_STYLE.NORMAL;
                         break;
+                    case "coil":
+                        style.tails = CONSTANTS.ARROW_HEAD_STYLE[{
+                            "top": "COIL_TOP",
+                            "bottom": "COIL_BOTTOM",
+                        }[options.style.tail.side]];
+                        break;
                 }
 
                 // Head style.
@@ -3339,6 +3497,9 @@ class UI {
                             "top": "HARPOON_TOP",
                             "bottom": "HARPOON_BOTTOM",
                         }[options.style.head.side]];
+                        break;
+                    case "multimap":
+                        style.heads = CONSTANTS.ARROW_HEAD_STYLE.MULTIMAP;
                         break;
                 }
                 break;
@@ -3483,42 +3644,54 @@ class UI {
 
     /// Load macros from a URL.
     load_macros_from_url(url) {
+        // Cancel any in-flight URL fetches.
+        const macro_update_number = ++this.macro_update_number;
         // Reset the stored macro URL. We don't want to store outdated URLs, but we also don't
         // want to store invalid URLs, so we'll set `this.macro_url` when we succeed in fetching the
         // definitions.
         this.macro_url = null;
+        this.macro_url_text = null;
 
-        const macro_input = this.panel.global.query_selector("input");
+        const macro_url_input = this.macros_pane.query_selector('input[type="text"]');
         url = url.trim();
-        macro_input.element.value = url;
-
-        const success_indicator = macro_input.parent.query_selector(".success-indicator");
-        success_indicator.class_list.remove("success", "failure");
+        macro_url_input.element.value = url;
+        const macro_input = this.macros_pane.query_selector("textarea");
 
         // Clear the error banner if it's an error caused by a previous failure of
         // `load_macros`.
         UI.dismiss_error("macro-load");
 
         if (url !== "") {
-            success_indicator.class_list.add("unknown");
             // CORS is terribly frustrating. We simply want to fetch some text, but are often
             // unable to do so, because CORS is opt-in and most sites have not. To alleviate this
             // problem, we try to prefix URLs that failed to load with the following service
             // (which should surely not be necessary with `credentials: "omit"`). In doing so, we
             // are hoping that the service never becomes malicious.
-            const CORS_PROXY = "https://api.allorigins.win/raw?url=";
+            const CORS_PROXY = "https://proxy.cors.sh/";
 
             const attempt_to_fetch_macros = (url, prefix = "", repeat = true) => {
                 fetch(`${prefix}${url}`, { credentials: "omit" })
-                    .then((response) => response.text())
+                    .then((response) => {
+                        if (response.ok) {
+                            return response.text();
+                        }
+                        return Response.error();
+                    })
                     .then((text) => {
+                        if (macro_update_number !== this.macro_update_number) {
+                            return;
+                        }
                         this.load_macros(text);
+                        this.macro_text = null;
                         this.macro_url = url;
-                        success_indicator.class_list.remove("unknown");
-                        success_indicator.class_list.add("success");
-                        macro_input.element.blur();
+                        this.macro_url_text = text.trim();
+                        macro_input.element.value = this.macro_url_text;
+                        macro_url_input.element.blur();
                     })
                     .catch(() => {
+                        if (macro_update_number !== this.macro_update_number) {
+                            return;
+                        }
                         if (repeat && !url.startsWith(CORS_PROXY)) {
                             // Attempt to fetch using cors-anywhere.
                             attempt_to_fetch_macros(url, CORS_PROXY, false);
@@ -3529,12 +3702,13 @@ class UI {
                             "from the given URL.",
                             "macro-load",
                         );
-                        success_indicator.class_list.remove("unknown");
-                        success_indicator.class_list.add("failure");
                     });
             };
             attempt_to_fetch_macros(url);
         } else {
+            this.macro_text = null;
+            macro_input.element.value = "";
+
             // If the URL is empty, we simply reset all macro and colour definitions (as if the user
             // had never loaded any macros or colours).
             this.macros = new Map();
@@ -3549,13 +3723,48 @@ class UI {
             this.colour_picker.update_latex_colours(this);
         }
     }
+
+    /// Save the current diagram in the URL.
+    save_diagram(is_necessary = true) {
+        // `data` is the new URL.
+        const { data } = this.quiver.export(
+            "base64",
+            this.settings,
+            this.options(),
+            this.definitions(),
+        );
+        if (is_necessary || data !== window.location.href) {
+            safe_history("pushState", data);
+        }
+    }
+
+    /// Save the current diagram if it is not currently saved.
+    autosave_diagram() {
+        if (this.start_new_history) {
+            this.start_new_history = false;
+            this.save_diagram();
+            return;
+        }
+        if (this.settings.get("quiver.autosave")) {
+            const { data } = this.quiver.export(
+                "base64",
+                this.settings,
+                this.options(),
+                this.definitions(),
+            );
+            if (data !== window.location.href) {
+                safe_history("replaceState", data);
+            }
+        }
+    }
 }
 
 /// The history system (i.e. undo and redo).
 class History {
     constructor() {
         // A list of all actions taken by the user.
-        // Each "action" actually comprises a list of atomic actions.
+        // Each "action" actually comprises a list of atomic actions. Each action is of the form
+        // `{ group, actions }`.
         this.actions = [];
 
         // The index after the last taken action (usually equal to `this.actions.length`).
@@ -3568,8 +3777,15 @@ class History {
         this.states = [new History.State(new Set(), Position.zero())];
 
         // We allow history events to be collapsed if two consecutive events have the same
-        // (elementwise) `collapse` array. This tracks the previous one.
+        // (elementwise) `collapse` array. For instance, if a user edits a label twice in a row, it
+        // should record the overall change, rather than both edits as individual events. This
+        // variable tracks the previous one.
         this.collapse = null;
+
+        // We also allow history events to be grouped, so they are executed and undone together.
+        // This is distinct from collapsing, which modifies history events, rather than groups them.
+        this.is_grouping = false;
+        this.group = 0;
     }
 
     /// Add a reversible event to the history. Its effect will not be invoked (i.e. one should
@@ -3586,11 +3802,12 @@ class History {
         const state = new History.State(selection, ui.focus_position);
         this.states[this.present] = state;
         this.actions.splice(this.present, this.actions.length - this.present);
-        this.actions.push(actions);
+        this.actions.push({ actions, group: this.is_grouping ? this.group : null });
 
         if (invoke) {
             this.redo(ui);
         } else {
+            ui.autosave_diagram();
             ++this.present;
         }
 
@@ -3622,12 +3839,13 @@ class History {
 
     /// Adds a new history event, or collapses it into the previous event if the two match.
     add_or_modify_previous(ui, collapse, new_actions) {
+        // Currently, collapsing and grouping do not interact, so we simply ignore the group.
         const actions = this.get_collapsible_actions(collapse);
         if (actions !== null) {
             // If the previous history event was to modify the property `kind`, then we're just
             // going to modify that event rather than add a new one.
             let unchanged = true;
-            outer: for (const action of actions) {
+            outer: for (const action of actions.actions) {
                 // We require that each `kind` in `new_actions` is unique.
                 for (const new_action of new_actions) {
                     if (action.kind === new_action.kind) {
@@ -3643,9 +3861,11 @@ class History {
                 }
             }
             // Invoke the new property changes immediately.
-            this.effect(ui, actions, false);
+            this.effect(ui, actions.actions, false);
             if (unchanged) {
                 this.pop(ui);
+            } else {
+                ui.autosave_diagram();
             }
         } else {
             // If this is the start of our property modification, we need to add a new history
@@ -3669,6 +3889,17 @@ class History {
         ui.quiver.flush(this.present);
         this.states.splice(this.present + 1, 1);
         this.actions.splice(this.present, 1);
+    }
+
+    /// Start grouping actions.
+    begin_group() {
+        this.is_grouping = true;
+    }
+
+    /// Stop grouping actions.
+    end_group() {
+        this.is_grouping = false;
+        ++this.group;
     }
 
     /// Trigger an action. Returns whether the panel should be updated after the action.
@@ -3747,9 +3978,11 @@ class History {
                 case "label_colour":
                     for (const label_colour of action.label_colours) {
                         label_colour.cell.label_colour = label_colour[to];
+                        const colour = label_colour.cell.label_colour.is_not_black()
+                            ? label_colour.cell.label_colour.css() : null;
                         label_colour.cell.element.query_selector(".label").set_style({
-                            color: label_colour.cell.label_colour.css(),
-                            fill: label_colour.cell.label_colour.css(),
+                            color: colour, // For KaTeX rendering.
+                            fill: colour, // For Typst rendering.
                         });
                     }
                     update_panel = true;
@@ -3901,8 +4134,20 @@ class History {
             --this.present;
             this.permanentise();
 
-            // Trigger the reverse of the previous action.
-            const update_panel = this.effect(ui, this.actions[this.present], true);
+            let update_panel = false;
+
+            const group = this.actions[this.present].group;
+            while (true) {
+                // Trigger the reverse of the previous action.
+                update_panel
+                    = this.effect(ui, this.actions[this.present].actions, true) || update_panel;
+                if (this.present === 0 || group === null
+                    || this.actions[this.present - 1].group !== group) {
+                    break;
+                }
+                --this.present;
+            }
+
             ui.deselect();
             const state = this.states[this.present];
             ui.select(...state.selection);
@@ -3914,6 +4159,7 @@ class History {
             }
 
             ui.toolbar.update(ui);
+            ui.autosave_diagram();
 
             return true;
         }
@@ -3923,8 +4169,21 @@ class History {
 
     redo(ui) {
         if (this.present < this.actions.length) {
-            // Trigger the next action.
-            const update_panel = this.effect(ui, this.actions[this.present], false);
+            let update_panel = false;
+
+            const group = this.actions[this.present].group;
+            while (true) {
+                // Trigger the next action.
+                update_panel
+                    = this.effect(ui, this.actions[this.present].actions, false) || update_panel;
+                if (this.present + 1 === this.actions.length || group === null
+                    || this.actions[this.present + 1].group !== group
+                ) {
+                    break;
+                }
+                ++this.present;
+            }
+
 
             ++this.present;
             this.permanentise();
@@ -3943,6 +4202,7 @@ class History {
             }
 
             ui.toolbar.update(ui);
+            ui.autosave_diagram();
 
             return true;
         }
@@ -3976,6 +4236,8 @@ class Settings {
             // Whether to use a fixed size for the embedded `<iframe>`, or compute the size based on
             // the diagram.
             "export.embed.fixed_size": false,
+            // With which theme to export the embedded diagram.
+            "export.embed.theme": CONSTANTS.THEMES.LIGHT,
             // The width of an HTML embedded diagram in pixels.
             "export.embed.width": CONSTANTS.DEFAULT_EMBED_SIZE.WIDTH,
             // The height of an HTML embedded diagram in pixels.
@@ -3984,6 +4246,12 @@ class Settings {
             "diagram.var_corner": false,
             // Whether to use KaTeX or Typst rendering.
             "quiver.renderer": CONSTANTS.DEFAULT_RENDERER,
+            // Which quiver.sty version to target.
+            "quiver.package_version": CONSTANTS.PACKAGE_VERSION,
+            // Whether to use light theme or dark theme.
+            "quiver.theme": CONSTANTS.THEMES.LIGHT,
+            // Whether to autosave.
+            "quiver.autosave": false,
         };
         try {
             // Try to update the default values with the saved settings.
@@ -4005,6 +4273,23 @@ class Settings {
     set(setting, value) {
         this.data[setting] = value;
         safe_storage_set("settings", JSON.stringify(this.data));
+    }
+
+    /// Returns whether `quiver.package_version` is at least the specified version string.
+    package_version_is_at_least(version, base_version = this.get("quiver.package_version")) {
+        const valuesA = base_version.split(".");
+        const valuesB = version.split(".");
+        while (valuesA.length > 0) {
+            if (valuesB.length === 0) {
+                return true;
+            }
+            const a = parseInt(valuesA.shift());
+            const b = parseInt(valuesB.shift());
+            if (a !== b) {
+                return a > b;
+            }
+        }
+        return valuesB.length === 0;
     }
 }
 
@@ -4101,7 +4386,7 @@ class Panel {
                     [{
                         kind: "label",
                         value: this.label_input.element.value,
-                        cells: selection.map((cell) => ({
+                        cells: Array.from(ui.selection).map((cell) => ({
                             cell,
                             from: cell.label,
                             to: this.label_input.element.value,
@@ -4196,18 +4481,17 @@ class Panel {
             }
         });
 
-        const add_button = (title, label, key, action) => {
-            const button
-                = Panel.create_button_with_shortcut(ui, title, label, { key }, (event) => {
-                    this.unqueue_selected(ui);
-                    return action(event);
-                });
+        const add_button = (label, key, action) => {
+            const button = Panel.create_button_with_shortcut(ui, label, { key }, (event) => {
+                this.unqueue_selected(ui);
+                return action(event);
+            });
             button.set_attributes({ disabled: true });
             button.add_to(wrapper);
         };
 
         // The button to reverse an edge.
-        add_button("Reverse arrows", "⇌ Reverse", "r", () => {
+        add_button("Reverse arrows", "r", () => {
             ui.history.add(ui, [{
                 kind: "reverse",
                 cells: ui.selection,
@@ -4215,7 +4499,7 @@ class Panel {
         });
 
         // The button to flip an edge.
-        add_button("Flip arrows", "⥮ Flip", "e", () => {
+        add_button("Flip arrows", "e", () => {
             ui.history.add(ui, [{
                 kind: "flip",
                 cells: ui.selection,
@@ -4223,7 +4507,7 @@ class Panel {
         });
 
         // The button to flip a label.
-        add_button("Flip labels", "⥮ Flip labels", "f", () => {
+        add_button("Flip labels", "f", () => {
             ui.history.add(ui, [{
                 kind: "flip labels",
                 cells: ui.selection,
@@ -4484,6 +4768,10 @@ class Panel {
                 ["bottom-hook", "Bottom hook",
                     { name: "hook", side: "bottom" }, `${key_index++}`, ["short"]],
                 ["arrowhead", "Arrowhead", { name: "arrowhead"}, `${key_index++}`],
+                ["top-coil", "Top coil",
+                    { name: "coil", side: "top" }, `${key_index++}`, ["short", "start-of-line"]],
+                ["bottom-coil", "Bottom coil",
+                    { name: "coil", side: "bottom" }, `${key_index++}`, ["short"]],
             ],
             "tail-type",
             ["vertical", "short", "arrow-style", "kbd-requires-focus"],
@@ -4545,11 +4833,12 @@ class Panel {
             [
                 ["arrowhead", "Arrowhead", { name: "arrowhead" }, `${key_index++}`],
                 ["none", "No arrowhead", { name: "none" }, `${key_index++}`],
-                ["epi", "Epi", { name: "epi"}, `${key_index++}`],
+                ["epi", "Epi", { name: "epi" }, `${key_index++}`],
                 ["top-harpoon", "Top harpoon",
                     { name: "harpoon", side: "top" }, `${key_index++}`, ["short", "start-of-line"]],
                 ["bottom-harpoon", "Bottom harpoon",
                     { name: "harpoon", side: "bottom" }, `${key_index++}`, ["short"]],
+                ["multimap", "Multimap", { name: "multimap"}, `${key_index++}`],
             ],
             "head-type",
             ["vertical", "short", "arrow-style", "kbd-requires-focus"],
@@ -4819,9 +5108,84 @@ class Panel {
                     import_success.class_list.add("hidden");
                 };
 
-                const update_output = (data, prevent_defocus = false) => {
+                // Display warnings and dependencies.
+                const display_metadata = (metadata) => {
+                    warning.clear();
+
+                    const unsupported_items = kind === "export"
+                        && Array.from(metadata.tikz_incompatibilities
+                            || metadata.fletcher_incompatibilities
+                            || []).sort()
+                        || [];
+                    if (unsupported_items.length !== 0) {
+                        warning.add("The exported ").add(new DOM.Code(format))
+                            .add(" diagram may not match the ")
+                            .add(new DOM.Element("b").add("quiver"))
+                            .add(" diagram exactly, as ").add(new DOM.Code(format))
+                            .add(" does not support the following features that " +
+                                "appear in this diagram:");
+                        const list = new DOM.Element("ul").add_to(warning);
+                        for (const [index, item] of unsupported_items.entries()) {
+                            list.add(new DOM.Element("li")
+                                .add(`${item}${index + 1 < unsupported_items.length ? ";" : "."}`)
+                            );
+                        }
+                    }
+
+                    const dependencies = kind === "export" && format === "tikz-cd" ?
+                        Array.from(metadata.dependencies) : [];
+                    if (dependencies.length !== 0) {
+                        if (unsupported_items.length !== 0) {
+                            warning.add(new DOM.Element("br"));
+                        }
+                        warning.add("The exported ").add(new DOM.Code("tikz-cd"))
+                            .add(" diagram relies upon additional packages " +
+                            " that you may have to install for the diagram to render " +
+                            "correctly:");
+                        const list = new DOM.Element("ul").add_to(warning);
+                        // Sort dependencies on quiver versions to the top of the list, with later
+                        // versions higher than older versions.
+                        dependencies.sort(([a,], [b,]) => {
+                            if (a !== b && a.startsWith("quiver ")) {
+                                if (!b.startsWith("quiver ")) {
+                                    return -1;
+                                }
+                                return ui.settings.package_version_is_at_least(
+                                    b.replace("quiver ", ""),
+                                    a.replace("quiver ", ""),
+                                ) ? -1 : 1;
+                            }
+                            return 0;
+                        });
+                        for (let [library, reasons] of dependencies) {
+                            const li = new DOM.Element("li").add_to(list);
+                            let quiver_version = null;
+                            if (library.startsWith("quiver ")) {
+                                quiver_version = library.replace("quiver ", "");
+                                library = "quiver";
+                            }
+                            const url = {
+                                "tikz-nfold": "https://ctan.org/pkg/tikz-nfold",
+                                "quiver": "https://ctan.org/pkg/quiver",
+                            }[library];
+                            li.add(new DOM.Element("a", { href: url, target: "_blank" })
+                                .add(new DOM.Code(library)));
+                            if (quiver_version !== null) {
+                                li.add(` version ${quiver_version} or later`);
+                            }
+                            li.add(`, for ${Array.from(reasons).join("; ")}.`);
+                        }
+                    }
+
+                    warning.class_list.toggle("hidden",
+                        unsupported_items.length === 0 && dependencies.length === 0,
+                    );
+                };
+
+                const update_output = (data, metadata, prevent_defocus = false) => {
                     // At present, the data is always a string.
                     content.replace(data);
+                    display_metadata(metadata);
                     if (prevent_defocus) {
                         return;
                     }
@@ -4830,6 +5194,17 @@ class Panel {
                     // Safari seems to occasionally fail to select the text immediately, so we
                     // also select it after a delay to ensure the text is selected.
                     delay(() => content.select_contents());
+                };
+
+                const modify_and_update_output = (prevent_defocus = false) => {
+                    // Update the output.
+                    const { data, metadata } = modify(ui.quiver.export(
+                        format,
+                        ui.settings,
+                        ui.options(),
+                        ui.definitions(),
+                    ));
+                    update_output(data, metadata, prevent_defocus);
                 };
 
                 if (this.port === null) {
@@ -4861,15 +5236,7 @@ class Panel {
                     const sep_sliders = {};
                     const update_sep_slider = (axis) => {
                         this.sep[axis] = sep_sliders[axis].values();
-                        // Update the output. We ignore `metadata`, which currently does not
-                        // change in response to the settings.
-                        const { data } = modify(ui.quiver.export(
-                            format,
-                            ui.settings,
-                            ui.options(),
-                            ui.definitions(),
-                        ));
-                        update_output(data);
+                        modify_and_update_output();
                         // Update the label.
                         update_sep_label(sep_sliders[axis]);
                     };
@@ -4888,6 +5255,16 @@ class Panel {
                         update_sep_label(sep_sliders[axis]);
                         this.sliders.set(`${axis}_sep`, sep_sliders[axis]);
                     }
+                    const quiver_package_version = new DOM.Select([
+                            ["1.7.0", "1.7.0 (latest)"],
+                            ["1.6.0", "1.6.0 (TeX Live 2026)"],
+                            ["1.2.0", "1.2.0 (TeX Live 2024 – 2025)"]
+                        ],
+                        ui.settings.get("quiver.package_version"),
+                        { name: "quiver_package_version" }).listen("change", (event) => {
+                            ui.settings.set("quiver.package_version", event.target.value);
+                            modify_and_update_output();
+                        });
 
                     latex_tip = new DOM.Element("span", { class: "tip hidden tikz-cd" });
                     latex_tip.add("Remember to include ")
@@ -4917,7 +5294,7 @@ class Panel {
                         .add_to(port_pane);
                     latex_tip.add(new DOM.Element("span", { class: "update" })
                         .add("updated on ")
-                        .add(new DOM.Element("time").add("2025-07-05"))
+                        .add(new DOM.Element("time").add("2026-07-27"))
                     );
 
                     typst_tip = new DOM.Element("span", { class: "tip hidden typst" });
@@ -4974,6 +5351,12 @@ class Panel {
                             .add(sep_sliders.column.label)
                             .add(sep_sliders.row.label)
                         )
+                        .add(
+                            new DOM.Element("label")
+                                .add(new DOM.Element("code").add("quiver.sty"))
+                                .add(" version:")
+                                .add(quiver_package_version)
+                        )
                         .add_to(port_pane);
                     typst_options = new DOM.Div({ class: "options typst hidden" })
                         .add(new DOM.Element("label")
@@ -4989,6 +5372,19 @@ class Panel {
                         width: new DOM.Element("input", { type: "number", min: "0" }),
                         height: new DOM.Element("input", { type: "number", min: "0" }),
                     };
+                    const scale_slider = new DOM.Multislider("Scale", -1, 1, 0.25)
+                        .listen("input", () => {
+                            modify_and_update_output(true);
+                        });
+                    this.sliders.set("scale", scale_slider);
+                    delay(() => scale_slider.thumbs[0].set_value(0));
+                    const dark_mode_select = new DOM.Select([
+                        [CONSTANTS.THEMES.LIGHT, "Light"],
+                        [CONSTANTS.THEMES.DARK, "Dark"]
+                    ], ui.settings.get("export.embed.theme")).listen("change", (event) => {
+                        ui.settings.set("export.embed.theme", event.target.value);
+                        modify_and_update_output(true);
+                    });
                     embed_options = new DOM.Div({ class: "options embed hidden" })
                         .add(new DOM.Element("label")
                             .add(fixed_size_checkbox)
@@ -4996,6 +5392,8 @@ class Panel {
                         )
                         .add(new DOM.Element("label").add("Width: ").add(embed_size.width))
                         .add(new DOM.Element("label").add("Height: ").add(embed_size.height))
+                        .add(scale_slider.label)
+                        .add(new DOM.Element("label").add("Theme:").add(dark_mode_select))
                         .add_to(port_pane);
 
                     const checkboxes = [
@@ -5032,15 +5430,7 @@ class Panel {
                                 checkbox.get_attribute("data-setting"),
                                 checkbox.element.checked,
                             );
-                            // Update the output. We ignore `metadata`, which currently does not
-                            // change in response to the settings.
-                            const { data } = modify(ui.quiver.export(
-                                format,
-                                ui.settings,
-                                ui.options(),
-                                ui.definitions(),
-                            ));
-                            update_output(data);
+                            modify_and_update_output();
                         });
                         // Prevent the highlighted output from being deselected when changing a
                         // setting.
@@ -5053,13 +5443,7 @@ class Panel {
                             value = CONSTANTS.DEFAULT_EMBED_SIZE[dimension.toUpperCase()];
                         }
                         ui.settings.set(`export.embed.${dimension}`, value);
-                        const { data } = modify(ui.quiver.export(
-                            "html",
-                            ui.settings,
-                            ui.options(),
-                            ui.definitions(),
-                        ));
-                        update_output(data, true);
+                        modify_and_update_output(true);
                     };
 
                     for (const dimension of ["width", "height"]) {
@@ -5420,53 +5804,8 @@ class Panel {
                 // Clear any existing errors, which do not persist between tabs.
                 hide_errors_and_warnings();
 
-                // Display a warning if necessary.
-                const unsupported_items = kind === "export"
-                        && Array.from(metadata.tikz_incompatibilities
-                            || metadata.fletcher_incompatibilities
-                            || []).sort()
-                        || [];
-                if (unsupported_items.length !== 0) {
-                    warning.class_list.remove("hidden");
-                    warning.add("The exported ").add(new DOM.Code(format))
-                        .add(" diagram may not match the ")
-                        .add(new DOM.Element("b").add("quiver"))
-                        .add(" diagram exactly, as ").add(new DOM.Code(format))
-                        .add(" does not support the following features that " +
-                            "appear in this diagram:");
-                    const list = new DOM.Element("ul").add_to(warning);
-                    for (const [index, item] of unsupported_items.entries()) {
-                        list.add(new DOM.Element("li")
-                            .add(`${item}${index + 1 < unsupported_items.length ? ";" : "."}`)
-                        );
-                    }
-                }
-                const dependencies = kind === "export" && format === "tikz-cd" ?
-                    metadata.dependencies : new Map();
-                if (dependencies.size !== 0) {
-                    warning.class_list.remove("hidden");
-                    if (unsupported_items.length !== 0) {
-                        warning.add(new DOM.Element("br"));
-                    }
-                    warning.add("The exported ").add(new DOM.Code("tikz-cd"))
-                        .add(" diagram relies upon additional packages " +
-                        " that you may have to install for the diagram to render " +
-                        "correctly:");
-                    const list = new DOM.Element("ul").add_to(warning);
-                    for (const [library, reasons] of dependencies) {
-                        const li = new DOM.Element("li").add_to(list);
-                        const url = {
-                            "tikz-nfold": "https://ctan.org/pkg/tikz-nfold",
-                            "quiver": "https://ctan.org/pkg/quiver",
-                        }[library];
-                        if (library === "quiver") {
-                            li.add("The latest version of ");
-                        }
-                        li.add(new DOM.Element("a", { href: url, target: "_blank" })
-                            .add(new DOM.Code(library)));
-                        li.add(`, for ${Array.from(reasons).join("; ")}.`);
-                    }
-                }
+                // Display warnings and dependencies.
+                display_metadata(metadata);
 
                 // Update the note.
                 note.clear();
@@ -5490,9 +5829,6 @@ class Panel {
                 // Show/hide relevant UI elements.
                 latex_tip.class_list.toggle("hidden", kind !== "export" || format !== "tikz-cd");
                 typst_tip.class_list.toggle("hidden", kind !== "export" || format !== "fletcher");
-                warning.class_list.toggle("hidden",
-                    unsupported_items.length === 0 && dependencies.size === 0,
-                );
                 latex_options.class_list.toggle(
                     "hidden",
                     kind !== "export" || format !== "tikz-cd",
@@ -5524,7 +5860,7 @@ class Panel {
                 port_pane.class_list.remove("import", "export");
                 port_pane.class_list.add(kind);
 
-                update_output(data);
+                update_output(data, metadata);
                 if (kind === "import" && format === "tikz-cd") {
                     delay(() => textarea.element.focus());
                 }
@@ -5538,7 +5874,6 @@ class Panel {
         // The import button.
         const import_from_tikz = Panel.create_button_with_shortcut(
             ui,
-            "tikz-cd diagram",
             "tikz-cd",
             { key: "I", modifier: true, context: Shortcuts.SHORTCUT_PRIORITY.Always },
             () => {
@@ -5552,7 +5887,6 @@ class Panel {
         const export_to_latex = Panel.create_button_with_shortcut(
             ui,
             "LaTeX",
-            "LaTeX",
             { key: "E", modifier: true, context: Shortcuts.SHORTCUT_PRIORITY.Always },
             () => {
                 if (ui.settings.get("quiver.renderer") === "katex") {
@@ -5563,7 +5897,6 @@ class Panel {
         const export_to_typst = Panel.create_button_with_shortcut(
             ui,
             "Typst",
-            "Typst",
             { key: "E", modifier: true, context: Shortcuts.SHORTCUT_PRIORITY.Always },
             () => {
                 if (ui.settings.get("quiver.renderer") === "typst") {
@@ -5573,54 +5906,62 @@ class Panel {
         ).set_attributes({ class: "typst-only" });
 
         // Create the `<select>` for the current maths renderer.
-        const renderer_select = new DOM.Element("select", { name: "renderer" })
-            .listen("change", (event) => {
-                const renderer = event.target.value;
-                ui.settings.set("quiver.renderer", renderer);
+        const renderer_select = new DOM.Select(
+            [["katex", "LaTeX"], ["typst", "Typst"]],
+            ui.settings.get("quiver.renderer"),
+            { name: "renderer" },
+        ).listen("change", (event) => {
+            const renderer = event.target.value;
+            ui.settings.set("quiver.renderer", renderer);
 
-                const previous_bullet = `${renderer === "typst" ? "\\" : ""}bullet`;
-                const new_bullet = `${renderer === "typst" ? "" : "\\"}bullet`;
-                if (!ui.quiver.is_empty()) {
-                    for (const vertex of ui.quiver.cells[0]) {
-                        if (vertex.label === previous_bullet) {
-                            vertex.label = new_bullet;
-                        }
+            const previous_bullet = `${renderer === "typst" ? "\\" : ""}bullet`;
+            const new_bullet = `${renderer === "typst" ? "" : "\\"}bullet`;
+            if (!ui.quiver.is_empty()) {
+                for (const vertex of ui.quiver.cells[0]) {
+                    if (vertex.label === previous_bullet) {
+                        vertex.label = new_bullet;
                     }
                 }
+            }
 
-                const label_rerender = () => {
-                    ui.quiver.all_cells().forEach((cell) => ui.panel.render_maths(ui, cell));
-                };
+            const label_rerender = () => {
+                ui.quiver.all_cells().forEach((cell) => ui.panel.render_maths(ui, cell));
+            };
 
-                switch (renderer) {
-                    case "katex":
-                        // KaTeX is always loaded, so we can immediately rerender.
+            switch (renderer) {
+                case "katex":
+                    // KaTeX is always loaded, so we can immediately rerender.
+                    label_rerender();
+                    break;
+
+                case "typst":
+                    // We must load Typst before rendering.
+                    load_typst(ui).then((_) => {
                         label_rerender();
-                        break;
+                    });
+                    break;
+            }
+        });
 
-                    case "typst":
-                        // We must load Typst before rendering.
-                        load_typst(ui).then((_) => {
-                            label_rerender();
-                        });
-                        break;
-                }
-            });
-
-        // Add the options to the `<select>`.
-        for (const [renderer, text] of [["katex", "LaTeX"], ["typst", "Typst"]]) {
-            const option = new DOM.Element("option").set_attributes({
-                value: renderer
-            }).add(text);
-            renderer_select.add(option);
-        }
-        renderer_select.element.value = ui.settings.get("quiver.renderer");
-
-        this.global = new DOM.Div({ class: "panel global" }).add(
-            new DOM.Element("label").add("Renderer: ")
-        ).add(renderer_select).add(
+        this.global = new DOM.Div({ class: "panel global" })
+        .add(renderer_select).add(
             new DOM.Element("label").add("Import: ").set_attributes({ "class": "katex-only" })
-        ).add(import_from_tikz).add(
+        ).add(import_from_tikz)
+        .add(new DOM.Element("button", { class: "katex-only" }).add("Macros")
+            .listen("click", () => {
+                const is_hidden = ui.macros_pane.class_list.contains("hidden");
+                if (!ui.panel.dismiss_port_pane(ui)) {
+                    ui.dismiss_pane();
+                }
+                if (is_hidden) {
+                    ui.macros_pane.query_selector("textarea").element.value = ui.macro_text
+                        || ui.macro_url_text
+                        || "";
+                    ui.macros_pane.class_list.remove("hidden");
+                    ui.macros_pane.query_selector('input[type="text"]').element.focus();
+                }
+            })
+        ).add(
             new DOM.Element("label").add("Export: ")
         ).add(
             // The shareable link button.
@@ -5634,29 +5975,8 @@ class Panel {
               .listen("click", () => {
                   display_port_pane("export", "html");
               })
-        ).add(export_to_latex).add(export_to_typst).add(
-            new DOM.Div({ class: "indicator-container katex-only" }).add(
-                new DOM.Element("label").add("Macros: ")
-                    .add(
-                        new DOM.Element("input", {
-                            type: "text",
-                            placeholder: "Paste URL here",
-                        }).listen("wheel", (event) => {
-                            event.stopImmediatePropagation();
-                        }, { passive: true }).listen("keydown", (event, input) => {
-                            if (event.key === "Enter") {
-                                event.stopPropagation();
-                                ui.load_macros_from_url(input.value);
-                                input.blur();
-                            }
-                        }).listen("paste", (_, input) => {
-                            delay(() => ui.load_macros_from_url(input.value));
-                        })
-                    ).add(
-                        new DOM.Div({ class: "success-indicator" })
-                    )
-            )
-        );
+        ).add(export_to_latex)
+        .add(export_to_typst);
 
         // Prevent propagation of pointer events when interacting with the global options.
         this.global.listen(pointer_event("down"), (event) => {
@@ -5667,10 +5987,8 @@ class Panel {
     }
 
     /// Creates a UI button with an associated keyboard shortcut.
-    static create_button_with_shortcut(ui, title, label, shortcut, action) {
-        const button = new DOM.Element("button", { title })
-            .add(label)
-            .listen("click", action);
+    static create_button_with_shortcut(ui, label, shortcut, action) {
+        const button = new DOM.Element("button").add(label).listen("click", action);
         ui.shortcuts.add([shortcut], (event) => {
             if (!button.element.disabled) {
                 action(event);
@@ -5773,12 +6091,12 @@ class Panel {
             svg.set_attributes({ xmlns: DOM.SVGElement.NAMESPACE });
 
             for (const colour of ["black", "grey"]) {
-                arrow.style.colour = colour;
                 arrow.redraw();
                 // The `style` transforms the position of the arrow, which we don't want here,
                 // where we're trying to automatically position the arrows in the centre of the
                 // buttons.
                 svg.remove_attributes("style");
+                svg.set_attributes({ color: colour });
                 if (draw_label) {
                     arrow.label.element.set_style({
                         width: `${LABEL_SIZE - LABEL_MARGIN * 2}px`,
@@ -5836,8 +6154,7 @@ class Panel {
                     }
 
                     const left = options_list.class_list.contains("vertical")
-                        ? ((i % 2 === 0 && classes.includes("short"))
-                            ? option.element.offsetWidth : 0)
+                        ? option.bounding_rect().x - options_list.bounding_rect().x
                         : option.element.offsetLeft;
                     options_list.add(new DOM.Element("kbd", { class: "hint button" }, {
                         left: `${left}px`,
@@ -6124,14 +6441,15 @@ class Panel {
                         for (const component of ["tail", "body", "head"]) {
                             let value;
                             // The following makes the assumption that the distinguished names
-                            // `cell`, `hook` and `harpoon` are unique, even between different
-                            // components.
+                            // `cell`, `hook`, `harpoon`, and `coil` are unique, even between
+                            // different components.
                             switch (cell.options.style[component].name) {
                                 case "cell":
                                     value = "solid";
                                     break;
                                 case "hook":
                                 case "harpoon":
+                                case "coil":
                                     value = `${
                                         cell.options.style[component].side
                                     }-${cell.options.style[component].name}`;
@@ -6746,16 +7064,7 @@ class Toolbar {
             "Save",
             "save",
             [{ key: "S", modifier: true, context: Shortcuts.SHORTCUT_PRIORITY.Always }],
-            () => {
-                const { data } = ui.quiver.export(
-                    "base64",
-                    ui.settings,
-                    ui.options(),
-                    ui.definitions(),
-                );
-                // `data` is the new URL.
-                history.pushState({}, "", data);
-            },
+            () => ui.save_diagram(),
         );
 
         add_action(
@@ -6827,16 +7136,13 @@ class Toolbar {
 
         const transform = add_subtoolbar("Transform", "transform");
 
-        add_action(
-            "Flip hor.",
-            "flip-hor",
-            [],
-            () => {
+        const transform_actions = {
+            flip_hor: () => {
                 const vertices = ui.quiver.all_cells().filter((cell) => cell.is_vertex());
                 const bounding_rect = ui.quiver.bounding_rect();
                 if (bounding_rect !== null) {
                     const [[x_min,], [x_max,]] = bounding_rect;
-                    ui.history.add(ui, [{
+                    return [{
                         kind: "move",
                         displacements: vertices.map((vertex) => ({
                             vertex,
@@ -6866,21 +7172,16 @@ class Toolbar {
                                     to: 180 - edge.options.angle,
                                 };
                             }),
-                    }], true);
+                    }];
                 }
+                return [];
             },
-            transform
-        );
-        add_action(
-            "Flip ver.",
-            "flip-ver",
-            [],
-            () => {
+            flip_ver: () => {
                 const vertices = ui.quiver.all_cells().filter((cell) => cell.is_vertex());
                 const bounding_rect = ui.quiver.bounding_rect();
                 if (bounding_rect !== null) {
                     const [[, y_min], [, y_max]] = bounding_rect;
-                    ui.history.add(ui, [{
+                    return [{
                         kind: "move",
                         displacements: vertices.map((vertex) => ({
                             vertex,
@@ -6910,21 +7211,16 @@ class Toolbar {
                                     to: -edge.options.angle,
                                 };
                             }),
-                    }], true);
+                    }];
                 }
+                return [];
             },
-            transform
-        );
-        add_action(
-            "Rotate",
-            "rotate",
-            [],
-            () => {
+            rotate: () => {
                 const vertices = ui.quiver.all_cells().filter((cell) => cell.is_vertex());
                 const bounding_rect = ui.quiver.bounding_rect();
                 if (bounding_rect !== null) {
                     const [[x_min, y_min], [x_max,]] = bounding_rect;
-                    ui.history.add(ui, [{
+                    return [{
                         kind: "move",
                         displacements: vertices.map((vertex) => ({
                             vertex,
@@ -6943,9 +7239,68 @@ class Toolbar {
                             }
                             return { edge, from: edge.options.angle, to };
                         }),
-                    }], true);
+                    }];
                 }
+                return [];
             },
+        }
+
+        add_action(
+            "Flip hor.",
+            "flip-hor",
+            [],
+            () => ui.history.add(ui, transform_actions.flip_hor(), true),
+            transform
+        );
+        add_action(
+            "Flip ver.",
+            "flip-ver",
+            [],
+            () => ui.history.add(ui, transform_actions.flip_ver(), true),
+            transform
+        );
+        add_action(
+            "Flip diag.",
+            "flip-diag-nw",
+            [],
+            () => {
+                ui.history.begin_group();
+                ui.history.add(ui, transform_actions.rotate(), true);
+                ui.history.add(ui, transform_actions.flip_hor(), true);
+                ui.history.end_group();
+            },
+            transform
+        );
+        add_action(
+            "Flip diag.",
+            "flip-diag-ne",
+            [],
+            () => {
+                ui.history.begin_group();
+                ui.history.add(ui, transform_actions.flip_hor(), true);
+                ui.history.add(ui, transform_actions.rotate(), true);
+                ui.history.end_group();
+            },
+            transform
+        );
+        add_action(
+            "Rotate",
+            "rotate-cw",
+            [],
+            () => {
+                ui.history.begin_group();
+                for (let i = 0; i < 3; ++i) {
+                    ui.history.add(ui, transform_actions.rotate(), true);
+                }
+                ui.history.end_group();
+            },
+            transform
+        );
+        add_action(
+            "Rotate",
+            "rotate-acw",
+            [],
+            () => ui.history.add(ui, transform_actions.rotate(), true),
             transform
         );
 
@@ -7040,6 +7395,51 @@ class Toolbar {
             },
             settings,
         );
+
+        const update_autosave_action = () => {
+            const autosave = ui.settings.get("quiver.autosave");
+            const element = this.element.query_selector('.action[data-name="autosave-on"]');
+            let name = element.query_selector(".name").clear();
+            if (autosave) {
+                name = new DOM.Element("s").add_to(name);
+            }
+            name.add("Autosave");
+            element.query_selector(".symbol img").set_attributes({
+                src: `icons/autosave-${autosave ? "off" : "on"}.svg`,
+            });
+        };
+
+        add_action(
+            "",
+            "autosave-on",
+            [],
+            function () {
+                const autosave = !ui.settings.get("quiver.autosave")
+                ui.settings.set("quiver.autosave", autosave);
+                if (autosave) {
+                    // If the diagram has not been saved manually, then we save the diagram: in
+                    // essence, switching autosave on acts like a manual save.
+                    ui.save_diagram(false);
+                    ui.start_new_history = true;
+                }
+                update_autosave_action();
+            },
+            settings,
+        );
+        update_autosave_action();
+
+        add_action(
+            "Dark theme",
+            "dark-theme",
+            [],
+            function () {
+                ui.switch_theme(ui.theme === CONSTANTS.THEMES.LIGHT
+                    ? CONSTANTS.THEMES.DARK : CONSTANTS.THEMES.LIGHT);
+                ui.settings.set("quiver.theme", ui.theme);
+            },
+            settings,
+        );
+        ui.switch_theme(ui.theme);
 
         add_action(
             "Shortcuts",
@@ -8160,7 +8560,7 @@ export class Edge extends Cell {
             }
             if (this.options.style.name === "arrow") {
                 const swap_sides = { top: "bottom", bottom: "top" };
-                if (this.options.style.tail.name === "hook") {
+                if (["hook", "coil"].includes(this.options.style.tail.name)) {
                     this.options.style.tail.side = swap_sides[this.options.style.tail.side];
                 }
                 if (this.options.style.head.name === "harpoon") {
@@ -8247,23 +8647,14 @@ const load_typst = (ui) => {
     if (Typst !== null) {
         return Typst;
     }
-    Typst = import("https://cdn.jsdelivr.net/npm/@myriaddreamin/typst.ts@0.6.1-rc3/dist/esm/contrib/all-in-one-lite.bundle.js").then((module) => {
+    Typst = import("https://cdn.jsdelivr.net/npm/@myriaddreamin/typst.ts@0.7.0/dist/esm/contrib/all-in-one-lite.bundle.js").then((module) => {
         const $typst = module.$typst;
-        const preloadRemoteFonts = module.preloadRemoteFonts;
         $typst.setCompilerInitOptions({
-            beforeBuild: [
-                preloadRemoteFonts([], {
-                    assets: ["text" , "cjk" , "emoji"],
-                    // Pinned commit from the `assets-fonts` branch.
-                    assetUrlPrefix: "https://cdn.jsdelivr.net/gh/Myriad-Dreamin/typst@bcaa00ae845bfb13ca06501f30c70ab13894517c/"
-                })
-            ],
-            getModule: () => "https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-web-compiler@0.6.1-rc3/pkg/typst_ts_web_compiler_bg.wasm",
+            getModule: () => "https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-web-compiler@0.7.0/pkg/typst_ts_web_compiler_bg.wasm",
         });
         $typst.setRendererInitOptions({
-            getModule: () => "https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-renderer@0.6.1-rc3/pkg/typst_ts_renderer_bg.wasm",
+            getModule: () => "https://cdn.jsdelivr.net/npm/@myriaddreamin/typst-ts-renderer@0.7.0/pkg/typst_ts_renderer_bg.wasm",
         });
-
         return $typst;
     }).catch(() => {
         // Handle Typst not loading (somewhat) gracefully.
@@ -8534,13 +8925,29 @@ document.addEventListener("DOMContentLoaded", () => {
             const scale = parseFloat(decodeURIComponent(query_data.get("scale")));
             if (!Number.isNaN(scale)) {
                 ui.pan_view(Offset.zero(), scale);
+            } else {
+                UI.display_error("Invalid scale amount.");
             }
         }
 
         // The `embed` parameter means that we should disable all UI elements and user interaction,
         // because the diagram is being displayed in an `<iframe>`.
         if (query_data.has("embed")) {
-            ui.switch_mode(new UIMode.Embedded())
+            ui.switch_mode(new UIMode.Embedded());
+            // By default, embedded diagrams will open in light mode, unless forced otherwise by the
+            // `theme` query parameter.
+            ui.switch_theme(CONSTANTS.THEMES.LIGHT);
+        }
+
+        // Allow the theme to be forced. The use case for this is embedded diagrams, but we
+        // currently permit the query parameter regardless.
+        if (query_data.has("theme")) {
+            const theme = query_data.get("theme");
+            if (Object.values(CONSTANTS.THEMES).includes(theme)) {
+                ui.switch_theme(theme);
+            } else {
+                UI.display_error("Unknown theme.");
+            }
         }
 
         // Set the renderer if it has been explicitly specified.
@@ -8549,6 +8956,8 @@ document.addEventListener("DOMContentLoaded", () => {
             if (["katex", "typst"].includes(renderer)) {
                 ui.settings.set("quiver.renderer", renderer);
                 ui.element.query_selector('select[name="renderer"]').element.value = renderer;
+            } else {
+                UI.display_error("Unknown renderer.");
             }
         }
 
@@ -8596,8 +9005,13 @@ document.addEventListener("DOMContentLoaded", () => {
             try {
                 // Decode the diagram.
                 QuiverImportExport.base64.import(ui, query_data.get("q"));
-                // If there is a `macro_url`, load the macros from it.
-                if (query_data.has("macro_url")) {
+                // If there are directly embedded macros, prefer them, to avoid URL fetch races.
+                if (query_data.has("macros")) {
+                    ++ui.macro_update_number;
+                    ui.macro_text = decodeURIComponent(query_data.get("macros")).trim();
+                    ui.load_macros(ui.macro_text);
+                // Otherwise, if there is a `macro_url`, load the macros from it.
+                } else if (query_data.has("macro_url")) {
                     ui.load_macros_from_url(decodeURIComponent(query_data.get("macro_url")));
                 }
                 // Adjust the diagram scale to fit the screen in embedded view.

@@ -5,7 +5,7 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/.." && pwd)"
 
 QUIVER_REPO_URL="${QUIVER_REPO_URL:-https://github.com/varkor/quiver}"
-QUIVER_REF_DEFAULT="eee8a987ce91525d24b1928b6e86547cf82df0cb"
+QUIVER_REF_DEFAULT="acf2b0dc6bc4cb482cef78da045402c80933eb07"
 QUIVER_REF="${QUIVER_REF:-$QUIVER_REF_DEFAULT}"
 
 OUTPUT_DIR="${REPO_ROOT}/vendor/quiver"

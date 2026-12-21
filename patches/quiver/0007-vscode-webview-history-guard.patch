@@ -1,0 +1,39 @@
+--- a/vendor/quiver/src/ui.mjs
++++ b/vendor/quiver/src/ui.mjs
+@@ -78,6 +78,18 @@ const safe_storage_set = (key, value) => {
+     }
+ };
+ 
++// quiver saves a diagram by putting its URL in the history. A VS Code webview refuses that, since
++// the URL belongs to another origin, so there is nothing to save into.
++const safe_history = (method, url) => {
++    try {
++        history[method]({}, "", url);
++    } catch (error) {
++        if (error.name !== "SecurityError") {
++            throw error;
++        }
++    }
++};
++
+ const post_bridge_error = (phase, error) => {
+     const message = error instanceof Error ? error.message : String(error);
+     window.parent.postMessage({
+@@ -3722,7 +3734,7 @@ class UI {
+             this.definitions(),
+         );
+         if (is_necessary || data !== window.location.href) {
+-            history.pushState({}, "", data);
++            safe_history("pushState", data);
+         }
+     }
+ 
+@@ -3741,7 +3753,7 @@ class UI {
+                 this.definitions(),
+             );
+             if (data !== window.location.href) {
+-                history.replaceState({}, "", data);
++                safe_history("replaceState", data);
+             }
+         }
+     }

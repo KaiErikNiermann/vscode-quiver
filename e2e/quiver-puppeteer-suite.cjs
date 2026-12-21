@@ -91,6 +91,52 @@ async function waitForReadyStatus(frame) {
   );
 }
 
+// Two vertices and an arrow, in quiver's base64 format: [version, vertex count, ...cells].
+const DIAGRAM = [0, 2, [0, 0, "A"], [1, 0, "B"], [0, 1]];
+
+// What only fails inside a real webview: the label colour under the dark theme, and upstream
+// saving through the history API, which rejects the cross-origin export URL.
+async function checkThemeAndSave(frame) {
+  await frame.evaluate((diagram) => {
+    window.__quiverErrors = [];
+    window.addEventListener("error", (event) => {
+      window.__quiverErrors.push(String(event.message));
+    });
+    // Absolute: a relative URL would resolve against the page's <base>, another origin.
+    const page = window.location.href.split("#")[0];
+    history.replaceState({}, "", `${page}#q=${btoa(JSON.stringify(diagram))}`);
+    window.dispatchEvent(new PopStateEvent("popstate"));
+  }, DIAGRAM);
+  await frame.waitForSelector(".vertex .label .katex", { timeout: 10_000 });
+
+  const click = (name) => frame.$eval(`.action[data-name="${name}"]`, (action) => action.click());
+  const labelColour = () =>
+    frame.$eval(".vertex .label .katex", (label) => getComputedStyle(label).color);
+
+  const light = await labelColour();
+  await click("dark-theme");
+  const dark = await labelColour();
+
+  await frame.evaluate(() => {
+    document.dispatchEvent(
+      new KeyboardEvent("keydown", { key: "s", ctrlKey: true, bubbles: true, cancelable: true }),
+    );
+  });
+  const autosaveOffered = await frame.$eval(
+    '.action[data-name="autosave-on"]',
+    (action) => getComputedStyle(action).display !== "none",
+  );
+  await click("save");
+  await sleep(500);
+
+  const errors = await frame.evaluate(() => window.__quiverErrors);
+  assert.deepEqual(
+    { autosaveOffered, errors, labelChangedInDarkTheme: light !== dark },
+    { autosaveOffered: false, errors: [], labelChangedInDarkTheme: true },
+    `light label ${light}, dark label ${dark}`,
+  );
+}
+
 async function run() {
   await openFixtureAndPanel();
   const browser = await connectToDebugBrowser(45_000);
@@ -107,6 +153,7 @@ async function run() {
       statusText.includes("q.uiver ready"),
       `Expected ready status in webview, got: ${statusText}`,
     );
+    await checkThemeAndSave(quiverFrame);
   } finally {
     // Not close(): that quits VS Code itself before the result gets back.
     await browser.disconnect();
