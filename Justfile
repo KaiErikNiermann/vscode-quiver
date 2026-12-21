@@ -22,8 +22,12 @@ lint: install
 test: install
     pnpm test
 
+# Run the webview test in a real VS Code, on a virtual display
+e2e: build
+    env -u WAYLAND_DISPLAY -u XDG_SESSION_TYPE xvfb-run -a pnpm test:e2e:quiver
+
 # Run all checks
-check: lint test build
+check: lint test build e2e
 
 # Watch for changes and rebuild
 watch: install

@@ -8,6 +8,32 @@ on:
   workflow_dispatch:
 
 jobs:
+  # The webview test downloads VS Code and takes far longer than the rest, so it runs only when
+  # something it reads has changed. Manual runs, and pushes with no known base, always run it.
+  changes:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      e2e: ${{ steps.filter.outputs.e2e }}
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Find what changed
+        id: filter
+        env:
+          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+        run: |
+          e2e=true
+          if git cat-file -e "${BASE}^{commit}" 2>/dev/null; then
+            changed="$(git diff --name-only "${BASE}...HEAD")"
+            pattern='^(src/|vendor/|e2e/|package\.json$|pnpm-lock\.yaml$|tsconfig\.json$|\.github/workflows/ci\.yml$)'
+            grep -qE "${pattern}" <<<"${changed}" || e2e=false
+          fi
+          echo "e2e=${e2e}" | tee -a "$GITHUB_OUTPUT"
+
   validate:
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -40,3 +66,40 @@ jobs:
 
       - name: Package VSIX
         run: pnpm package
+
+  e2e:
+    needs: changes
+    if: needs.changes.outputs.e2e == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6
+        with:
+          version: 10.14.0
+
+      - name: Setup Node
+        uses: actions/setup-node@v7
+        with:
+          node-version: 22
+          cache: pnpm
+
+      - name: Install dependencies
+        run: pnpm install --frozen-lockfile
+
+      - name: Build
+        run: pnpm build
+
+      - name: Webview test
+        run: xvfb-run -a pnpm test:e2e:quiver
+
+      - name: Upload VS Code logs
+        if: failure()
+        uses: actions/upload-artifact@v7
+        with:
+          name: vscode-logs
+          path: .vscode-test/user-data/logs
+          include-hidden-files: true
