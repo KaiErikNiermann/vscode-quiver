@@ -35,6 +35,10 @@ watch: install
 sync:
     pnpm sync:quiver
 
+# Show how far the vendored q.uiver is behind upstream (prints only)
+upstream:
+    DRY_RUN=1 bash scripts/report_upstream_drift.sh
+
 # Re-apply patches to vendored q.uiver
 patch:
     bash scripts/apply_quiver_patches.sh
